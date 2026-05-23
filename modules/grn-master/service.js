@@ -4,18 +4,19 @@ import { getConnection } from "../../config/db.js";
 // ── GET ALL ──────────────────────────────────────────────────────────────────
 export async function getAllGRN() {
   const conn = await getConnection();
-
   try {
     const result = await conn.execute(
       `SELECT
           h.TID,
           h.GRNNO,
-          TO_CHAR(h.GRNDATE, 'YYYY-MM-DD') AS GRNDATE,
+          TO_CHAR(h.GRNDATE, 'YYYY-MM-DD')  AS GRNDATE,
           h.CHALLANNO,
           h.PONO,
           h.USERID,
-          h.STATUS,
-          COUNT(d.TID) AS TOTAL_ITEMS
+          h.STATUS                           AS MASTER_STATUS,
+          COUNT(d.TID)                       AS TOTAL_ITEMS,
+          SUM(CASE WHEN d.STATUS = 1 THEN 1 ELSE 0 END) AS PENDING_COUNT,
+          SUM(CASE WHEN d.STATUS = 2 THEN 1 ELSE 0 END) AS APPROVED_COUNT
        FROM GRNHEADER h
        LEFT JOIN GRNDETAILS d ON d.GRNLINE = h.TID
        GROUP BY
@@ -25,7 +26,6 @@ export async function getAllGRN() {
       [],
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
-
     return result.rows;
   } finally {
     await conn.close();
@@ -36,27 +36,24 @@ export async function getAllGRN() {
 export async function getGRNById(tid) {
   const conn       = await getConnection();
   const numericTid = Number(tid);
-
   try {
-    // Master — GRNHEADER.TID
     const master = await conn.execute(
       `SELECT
-          TID,
-          GRNNO,
-          TO_CHAR(GRNDATE, 'YYYY-MM-DD') AS GRNDATE,
-          CHALLANNO,
-          PONO,
-          USERID,
-          STATUS
-       FROM GRNHEADER
-       WHERE TID = :tid`,
+          h.TID,
+          h.GRNNO,
+          TO_CHAR(h.GRNDATE, 'YYYY-MM-DD') AS GRNDATE,
+          h.CHALLANNO,
+          h.PONO,
+          h.USERID,
+          h.STATUS
+       FROM GRNHEADER h
+       WHERE h.TID = :tid`,
       { tid: numericTid },
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
 
     if (master.rows.length === 0) return null;
 
-    // Details — GRNDETAILS.GRNLINE = GRNHEADER.TID (FK)
     const details = await conn.execute(
       `SELECT
           TID,
@@ -82,10 +79,7 @@ export async function getGRNById(tid) {
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
 
-    return {
-      master:  master.rows[0],
-      details: details.rows,
-    };
+    return { master: master.rows[0], details: details.rows };
   } finally {
     await conn.close();
   }
@@ -94,9 +88,8 @@ export async function getGRNById(tid) {
 // ── CREATE ───────────────────────────────────────────────────────────────────
 export async function createGRN(master, details) {
   const conn = await getConnection();
-
   try {
-    // 1. Insert master → get new TID
+    // Step 1 — insert GRNHEADER, get generated TID back
     const masterResult = await conn.execute(
       `INSERT INTO GRNHEADER
           (GRNDATE, STATUS, USERID, PONO, CHALLANNO, GRNNO)
@@ -115,46 +108,19 @@ export async function createGRN(master, details) {
 
     const newTid = masterResult.outBinds.tid[0];
 
-    // 2. Insert details — GRNLINE = GRNHEADER.TID (FK)
-    //    GRNDETAILS.TID is auto by trigger — do NOT insert it
+    // Step 2 — insert GRNDETAILS rows
+    // STATUS is always hardcoded 1 (Pending) — never comes from frontend
     for (const item of details) {
       await conn.execute(
         `INSERT INTO GRNDETAILS
-            (
-              GRNLINE,
-              ITEMID,
-              REVQTY,
-              STOREID,
-              COST,
-              PONO,
-              ITEMTYPE,
-              UNIT_PRICE,
-              SELLING_UNIT_PRICE,
-              UOM,
-              REVTYPE,
-              STORERECVTYPE,
-              CHALLAN_NO,
-              GRNDATE,
-              STATUS
-            )
+            (GRNLINE, ITEMID, REVQTY, STOREID, COST, PONO,
+             ITEMTYPE, UNIT_PRICE, SELLING_UNIT_PRICE,
+             UOM, REVTYPE, STORERECVTYPE, CHALLAN_NO, GRNDATE, STATUS)
          VALUES
-            (
-              :grnline,
-              :itemid,
-              :revqty,
-              :storeid,
-              :cost,
-              :pono,
-              :itemtype,
-              :unit_price,
-              :selling_unit_price,
-              :uom,
-              :revtype,
-              :storerecvtype,
-              :challan_no,
-              TO_DATE(:grndate, 'YYYY-MM-DD'),
-              1
-            )`,
+            (:grnline, :itemid, :revqty, :storeid, :cost, :pono,
+             :itemtype, :unit_price, :selling_unit_price,
+             :uom, :revtype, :storerecvtype, :challan_no,
+             TO_DATE(:grndate, 'YYYY-MM-DD'), 1)`,
         {
           grnline:            newTid,
           itemid:             item.ITEMID,
@@ -185,15 +151,15 @@ export async function createGRN(master, details) {
 }
 
 // ── UPDATE ───────────────────────────────────────────────────────────────────
+// Only PENDING (STATUS=1) detail rows are updated.
+// Already-approved (STATUS=2) rows are intentionally skipped — stock is already in inventory.
 export async function updateGRN(tid, master, details) {
   const conn       = await getConnection();
   const numericTid = Number(tid);
-
   try {
     // 1. Update master header
     await conn.execute(
-      `UPDATE GRNHEADER
-       SET
+      `UPDATE GRNHEADER SET
           GRNDATE   = TO_DATE(:grndate, 'YYYY-MM-DD'),
           USERID    = :userid,
           PONO      = :pono,
@@ -210,53 +176,28 @@ export async function updateGRN(tid, master, details) {
       }
     );
 
-    // 2. Delete existing details by FK (GRNLINE = GRNHEADER.TID)
-    await conn.execute(
-      `DELETE FROM GRNDETAILS WHERE GRNLINE = :grnline`,
-      { grnline: numericTid }
-    );
-
-    // 3. Re-insert all details fresh
+    // 2. Update only PENDING detail rows (STATUS = 1)
+    //    Approved rows (STATUS = 2) are never touched — stock already committed
     for (const item of details) {
       await conn.execute(
-        `INSERT INTO GRNDETAILS
-            (
-              GRNLINE,
-              ITEMID,
-              REVQTY,
-              STOREID,
-              COST,
-              PONO,
-              ITEMTYPE,
-              UNIT_PRICE,
-              SELLING_UNIT_PRICE,
-              UOM,
-              REVTYPE,
-              STORERECVTYPE,
-              CHALLAN_NO,
-              GRNDATE,
-              STATUS
-            )
-         VALUES
-            (
-              :grnline,
-              :itemid,
-              :revqty,
-              :storeid,
-              :cost,
-              :pono,
-              :itemtype,
-              :unit_price,
-              :selling_unit_price,
-              :uom,
-              :revtype,
-              :storerecvtype,
-              :challan_no,
-              TO_DATE(:grndate, 'YYYY-MM-DD'),
-              1
-            )`,
+        `UPDATE GRNDETAILS SET
+            ITEMID             = :itemid,
+            REVQTY             = :revqty,
+            STOREID            = :storeid,
+            COST               = :cost,
+            PONO               = :pono,
+            ITEMTYPE           = :itemtype,
+            UNIT_PRICE         = :unit_price,
+            SELLING_UNIT_PRICE = :selling_unit_price,
+            UOM                = :uom,
+            REVTYPE            = :revtype,
+            STORERECVTYPE      = :storerecvtype,
+            CHALLAN_NO         = :challan_no,
+            GRNDATE            = TO_DATE(:grndate, 'YYYY-MM-DD')
+         WHERE TID     = :tid
+           AND GRNLINE = :grnline
+           AND STATUS  = 1`,
         {
-          grnline:            numericTid,
           itemid:             item.ITEMID,
           revqty:             item.REVQTY             || 0,
           storeid:            item.STOREID            || null,
@@ -270,6 +211,8 @@ export async function updateGRN(tid, master, details) {
           storerecvtype:      item.STORERECVTYPE      || null,
           challan_no:         item.CHALLAN_NO         || null,
           grndate:            item.GRNDATE || master.GRNDATE,
+          tid:                item.TID,
+          grnline:            numericTid,
         }
       );
     }
@@ -283,19 +226,80 @@ export async function updateGRN(tid, master, details) {
   }
 }
 
+// ── APPROVE ONE DETAIL ROW ───────────────────────────────────────────────────
+// STATUS: 1 (Pending) → 2 (Approved)
+// The DB trigger INV_UPDATE_STAT fires automatically on this UPDATE
+// and adds the received qty to ITEM_STOCK using weighted average price.
+export async function approveDetail(masterTid, detailTid) {
+  const conn = await getConnection();
+  try {
+    await conn.execute(
+      `UPDATE GRNDETAILS
+       SET STATUS = 2
+       WHERE TID     = :tid
+         AND GRNLINE = :grnline
+         AND STATUS  = 1`,
+      { tid: Number(detailTid), grnline: Number(masterTid) }
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    await conn.close();
+  }
+}
+
+// ── APPROVE ALL PENDING DETAIL ROWS ─────────────────────────────────────────
+// STATUS: 1 (Pending) → 2 (Approved) for every pending row under this GRN.
+// The DB trigger INV_UPDATE_STAT fires per-row and updates ITEM_STOCK each time.
+export async function approveAllDetails(masterTid) {
+  const conn = await getConnection();
+  try {
+    await conn.execute(
+      `UPDATE GRNDETAILS
+       SET STATUS = 2
+       WHERE GRNLINE = :grnline
+         AND STATUS  = 1`,
+      { grnline: Number(masterTid) }
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    await conn.close();
+  }
+}
+
 // ── DELETE ───────────────────────────────────────────────────────────────────
+// Only allowed when all detail rows are still PENDING (STATUS = 1).
+// Blocks delete if any row is already approved to protect stock integrity.
 export async function deleteGRN(tid) {
   const conn       = await getConnection();
   const numericTid = Number(tid);
-
   try {
-    // Delete details first (FK: GRNLINE = GRNHEADER.TID)
+    // Guard: reject delete if any detail row is already approved
+    const check = await conn.execute(
+      `SELECT COUNT(*) AS CNT
+       FROM GRNDETAILS
+       WHERE GRNLINE = :grnline
+         AND STATUS  = 2`,
+      { grnline: numericTid },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
+
+    if (check.rows[0].CNT > 0) {
+      throw new Error(
+        "Cannot delete: one or more detail rows are already approved and stock has been updated."
+      );
+    }
+
+    // Safe to delete — all rows are still pending
     await conn.execute(
       `DELETE FROM GRNDETAILS WHERE GRNLINE = :grnline`,
       { grnline: numericTid }
     );
-
-    // Then delete master
     await conn.execute(
       `DELETE FROM GRNHEADER WHERE TID = :tid`,
       { tid: numericTid }
